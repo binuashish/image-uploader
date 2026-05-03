@@ -1,0 +1,132 @@
+name: CI – Build, Lint & Test
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 1: Lint & Unit Tests
+  # ─────────────────────────────────────────────────────────────────────────────
+  test:
+    name: Lint & Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint || true          # warn-only; change to strict if ESLint config added
+
+      - name: Run unit tests
+        run: npm test
+        env:
+          PORT: 3099
+          INSTANCE_ID: ci-instance
+          S3_BUCKET_NAME: ci-bucket
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: FAKE_KEY_FOR_TESTS
+          AWS_SECRET_ACCESS_KEY: FAKE_SECRET_FOR_TESTS
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 2: Build Verification – ensure the server starts cleanly
+  # ─────────────────────────────────────────────────────────────────────────────
+  build-verify:
+    name: Build Verification
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20.x"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start server and verify it responds
+        run: |
+          export PORT=3001
+          export INSTANCE_ID=ci-verify
+          export S3_BUCKET_NAME=ci-bucket
+          export AWS_REGION=us-east-1
+          export AWS_ACCESS_KEY_ID=FAKE
+          export AWS_SECRET_ACCESS_KEY=FAKE
+          node src/server.js &
+          SERVER_PID=$!
+          echo "Server PID: $SERVER_PID"
+
+          # Wait up to 10 s for the server to become ready
+          for i in $(seq 1 10); do
+            if curl -sf http://localhost:3001/health > /dev/null; then
+              echo "✅ Server is up"
+              break
+            fi
+            echo "Waiting... ($i/10)"
+            sleep 1
+          done
+
+          # Confirm health endpoint returns expected JSON
+          RESPONSE=$(curl -sf http://localhost:3001/health)
+          echo "Health response: $RESPONSE"
+          echo "$RESPONSE" | grep -q '"status":"ok"' || (echo "❌ Unexpected response" && exit 1)
+
+          kill $SERVER_PID
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 3: Docker Build (Bonus) – only on push to main/master
+  # ─────────────────────────────────────────────────────────────────────────────
+  docker-build:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    needs: build-verify
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t image-uploader:${{ github.sha }} .
+
+      - name: Verify Docker image starts
+        run: |
+          docker run -d \
+            --name uploader-test \
+            -p 3001:3001 \
+            -e PORT=3001 \
+            -e INSTANCE_ID=docker-ci \
+            -e S3_BUCKET_NAME=ci-bucket \
+            -e AWS_REGION=us-east-1 \
+            -e AWS_ACCESS_KEY_ID=FAKE \
+            -e AWS_SECRET_ACCESS_KEY=FAKE \
+            image-uploader:${{ github.sha }}
+
+          sleep 3
+
+          curl -sf http://localhost:3001/health | grep '"status":"ok"' \
+            && echo "✅ Docker container healthy" \
+            || (echo "❌ Docker container failed" && docker logs uploader-test && exit 1)
+
+          docker stop uploader-test

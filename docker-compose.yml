@@ -1,0 +1,66 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Services:
+#   nginx       – load balancer on :80
+#   uploader-1  – backend instance 1 on :3001
+#   uploader-2  – backend instance 2 on :3002
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  # ── Instance 1 ──────────────────────────────────────────────────────────────
+  uploader-1:
+    build: .
+    container_name: uploader-instance-1
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: 3001
+      INSTANCE_ID: instance-1
+      AWS_REGION: ${AWS_REGION}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME}
+      USE_SIGNED_URLS: ${USE_SIGNED_URLS:-false}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ── Instance 2 ──────────────────────────────────────────────────────────────
+  uploader-2:
+    build: .
+    container_name: uploader-instance-2
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      PORT: 3002
+      INSTANCE_ID: instance-2
+      AWS_REGION: ${AWS_REGION}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME}
+      USE_SIGNED_URLS: ${USE_SIGNED_URLS:-false}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3002/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ── NGINX load balancer ──────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: nginx-lb
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      uploader-1:
+        condition: service_healthy
+      uploader-2:
+        condition: service_healthy
